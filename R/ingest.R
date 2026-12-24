@@ -116,7 +116,8 @@
 #' no intermediate R data frame. Memory stays flat no matter how large the
 #' run is.
 #'
-#' @return the number of spectra written.
+#' @return `list(n_spectra, file)`: the number of spectra written and the
+#'     index file written, which the run entry names ([D-038]).
 #'
 #' @noRd
 .build_run_index <- function(v, run_id, uid_base, dest_dir) {
@@ -181,9 +182,10 @@
         .INDEX_ROW_GROUP_SIZE, ")")
     DBI::dbExecute(con, sql)
 
-    as.integer(DBI::dbGetQuery(con, paste0(
-        "SELECT count(*) AS n FROM read_parquet(",
-        DBI::dbQuoteString(con, dest), ")"))$n)
+    list(n_spectra = as.integer(DBI::dbGetQuery(con, paste0(
+             "SELECT count(*) AS n FROM read_parquet(",
+             DBI::dbQuoteString(con, dest), ")"))$n),
+         file = dest)
 }
 
 #' Resolve the id a run will be known by.
@@ -248,24 +250,23 @@
     v <- .mzpeak_validate(archive)
     run_id <- .resolve_run_id(v, archive)
     uid_base <- .manifest_next_uid_base(m)
-    n <- .build_run_index(
+    built <- .build_run_index(
         v, run_id, uid_base,
         file.path(.index_spectra_path(path), paste0("run_id=", run_id)))
-    # [D-038] The run's index file and row groups; [D-017] its data origins.
-    rel <- file.path("index", "spectra", paste0("run_id=", run_id),
-                     "part-0.parquet")
 
+    # [D-038] The index file just written and its row groups; [D-017] the
+    # run's data origins.
     m <- .manifest_add_run(
         m, run_id = run_id, kind = "mzpeak", path = archive,
-        n_spectra = n, layout = v$layout,
+        n_spectra = built$n_spectra, layout = v$layout,
         profile = if (is.na(v$profile)) NA_character_ else basename(v$profile),
         centroid = if (is.na(v$centroid)) NA_character_
                    else basename(v$centroid),
-        data_origins = .parquet_data_origins(file.path(path, rel)),
-        index = .run_index_entry(path, rel))
+        data_origins = .parquet_data_origins(built$file),
+        index = .run_index_entry(path, built$file))
     .update_column_map(path, run_id, v)
     if (verbose) {
-        message("  ", run_id, ": ", n, " spectra")
+        message("  ", run_id, ": ", built$n_spectra, " spectra")
     }
     m
 }

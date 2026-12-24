@@ -236,3 +236,87 @@ test_that("[D-013] [D-017] [D-038] mzPeak run entries carry index and data_origi
     expect_identical(lapply(.raw_runs(ds), `[`, c("data_origins", "index")),
                      lapply(runs, `[`, c("data_origins", "index")))
 })
+
+## Written manifests are validated against the specification's
+## manifest.schema.json (Draft 2020-12), not only checked for key names: the
+## schema also constrains each field's shape, e.g. `row_groups` as two
+## non-negative integers and `data_origins` as an array of unique strings.
+
+test_that("[D-013] [D-017] [D-038] written mzPeak manifests pass manifest.schema.json", {
+    .skip_without_manifest_schema()
+    root <- tempfile()
+    dir.create(root)
+    a <- file.path(root, "QC01")
+    b <- file.path(root, "QC02")
+    .make_mzpeak_archive(a, n = 4L, run_id = "QC01")
+    .make_mzpeak_archive(b, n = 3L, run_id = "QC02", centroid = TRUE)
+    ds <- file.path(root, "ds")
+    createMzPeakDataset(a, path = ds, verbose = FALSE)
+    expect_identical(nrow(.manifest_schema_errors(ds)), 0L)
+    addMzPeakArchives(ds, b, verbose = FALSE)
+    expect_identical(nrow(.manifest_schema_errors(ds)), 0L)
+})
+
+test_that("[D-017] native manifests pass manifest.schema.json but for the index [D-037] still owes", {
+    ## Native datasets have no derived index yet ([D-037]), so their runs
+    ## cannot name one ([D-038]). Every other field the schema constrains,
+    ## `data_origins` among them, must already validate. When the native
+    ## index lands, this test must expect no errors at all.
+    .skip_without_manifest_schema()
+    for (partitioning in list(character(), "msLevel")) {
+        root <- tempfile()
+        dir.create(root)
+        ds <- .path(.native_dataset(root, partitioning = partitioning))
+        e <- .manifest_schema_errors(ds)
+        info <- paste(partitioning, collapse = ",")
+        expect_identical(e$keyword, rep("required", 2L), info = info)
+        expect_identical(e$missing, rep("index", 2L), info = info)
+        expect_identical(e$instancePath, c("/runs/0", "/runs/1"),
+                         info = info)
+    }
+})
+
+test_that("[D-038] a run of no spectra records row groups [0, 0] and validates", {
+    root <- tempfile()
+    dir.create(root)
+    a <- file.path(root, "EMPTY")
+    .make_mzpeak_archive(a, n = 0L, run_id = "EMPTY")
+    ds <- file.path(root, "ds")
+    createMzPeakDataset(a, path = ds, verbose = FALSE)
+    r <- .raw_runs(ds)[[1L]]
+    expect_identical(r$n_spectra, 0L)
+    expect_identical(r$index$path,
+                     file.path("index", "spectra", "run_id=EMPTY",
+                               "part-0.parquet"))
+    expect_identical(r$index$row_groups, list(0L, 0L))
+    expect_identical(r$data_origins, list())
+    .skip_without_manifest_schema()
+    expect_identical(nrow(.manifest_schema_errors(ds)), 0L)
+})
+
+test_that("[D-038] the index entry names the file the index build wrote", {
+    root <- tempfile()
+    dir.create(file.path(root, "index", "spectra", "blk"), recursive = TRUE)
+    f <- file.path(root, "index", "spectra", "blk", "runs-0-3.parquet")
+    arrow::write_parquet(data.frame(spectrum_id_ = 1:5), f,
+                         chunk_size = 2L)
+    e <- .run_index_entry(root, f)
+    expect_identical(e$path, "index/spectra/blk/runs-0-3.parquet")
+    expect_identical(e$row_groups, c(0L, 2L))
+    ## A file outside the dataset cannot be named relative to it.
+    out <- tempfile(fileext = ".parquet")
+    arrow::write_parquet(data.frame(spectrum_id_ = 1L), out)
+    expect_error(.run_index_entry(root, out), "not inside the dataset")
+})
+
+test_that("[D-017] data origins without spectrum_id_ to order them are a Format error", {
+    root <- tempfile()
+    dir.create(root)
+    f <- file.path(root, "part-0.parquet")
+    arrow::write_parquet(data.frame(data_origin = c("a", "b")), f)
+    expect_error(.parquet_data_origins(f), class = "mzstack_format")
+    ## No `data_origin` column at all: the spectra hold no origins.
+    g <- file.path(root, "part-1.parquet")
+    arrow::write_parquet(data.frame(spectrum_id_ = 1:2), g)
+    expect_identical(.parquet_data_origins(g), character())
+})

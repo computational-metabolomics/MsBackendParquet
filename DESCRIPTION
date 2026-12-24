@@ -57,6 +57,7 @@ Suggests:
     BiocStyle,
     bench,
     dplyr,
+    jsonvalidate,
     knitr,
     MsDataHub,
     MsExperiment,
