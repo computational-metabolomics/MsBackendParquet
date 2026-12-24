@@ -1,3 +1,21 @@
+# MsBackendParquet 1.1.1
+
+- Run entries in `mzStack.json` now carry `data_origins`, the distinct
+  `dataOrigin` values of the run in order of first appearance, and runs
+  ingested from mzPeak archives carry `index`, the index file and row groups
+  holding their spectra, as mzStack 0.2.0 requires. Manifests of mzPeak
+  datasets now validate against the specification's `manifest.schema.json`.
+  Native runs carry no `index` yet, because native datasets have no derived
+  index.
+- `addMzPeakArchives()` checks an archive's run id against the dataset before
+  writing anything, case-insensitively. Adding an archive whose run id is
+  taken used to overwrite the committed run's index before refusing, which
+  corrupted that run. Unpacked and copied archives are now stored under
+  `runs/run_id=<id>/`.
+- The tests validate written manifests against `manifest.schema.json` when
+  *jsonvalidate* (now in Suggests) and the specification's schemas are
+  available.
+
 # MsBackendParquet 0.99.12
 
 - `mzMLToParquet()` accepts gzip-compressed mzML and mzXML (`.mzML.gz`,
