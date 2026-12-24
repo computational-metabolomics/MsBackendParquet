@@ -438,6 +438,53 @@
     max(r$uid_base + r$n_spectra)
 }
 
+#' Refuse a run id the manifest already holds.
+#'
+#' A writer appending a run must reject a `run_id` already present (D-076).
+#' Callers that write files for the run check this *before* writing any, so
+#' a refused append cannot touch a committed run's files (D-069).
+#'
+#' Ids are compared case-insensitively, as `.unique_run_ids()` compares them.
+#' A run's files live under `run_id=<id>` directories, and on macOS and
+#' Windows `qc01` names the same directory as a committed `QC01`; accepting
+#' it would write into the committed run's directory (D-069).
+#'
+#' @noRd
+.manifest_check_run_id <- function(m, run_id) {
+    taken <- vapply(m$runs, function(r) as.character(r$run_id), character(1))
+    hit <- taken[tolower(taken) == tolower(run_id)]
+    if (length(hit))
+        stop("A run with id '", run_id, "' is already in this dataset",
+             if (!identical(hit[1L], run_id)) paste0(" as '", hit[1L], "'"),
+             ".", call. = FALSE)
+    invisible(run_id)
+}
+
+#' Refuse to write into a directory that holds a committed run.
+#'
+#' An append writes only under directories named for its new run id, which
+#' `.manifest_check_run_id()` has made unique. A run recorded by an older
+#' version may still lie anywhere under the dataset, so `dir` is also checked
+#' against every committed run's path, case-insensitively, before anything is
+#' written there (D-069).
+#'
+#' @noRd
+.manifest_check_unclaimed <- function(m, path, dir) {
+    paths <- vapply(m$runs, function(r) as.character(r$path)[1L],
+                    character(1))
+    paths <- paths[!is.na(paths)]
+    rel <- !grepl("^(/|[A-Za-z]:)", paths)
+    paths[rel] <- file.path(path, paths[rel])
+    fold <- function(p) tolower(sub("/+$", "", normalizePath(
+        p, winslash = "/", mustWork = FALSE)))
+    d <- fold(dir)
+    p <- fold(paths)
+    if (any(p == d | startsWith(p, paste0(d, "/"))))
+        stop("'", dir, "' holds a run already in this dataset.",
+             call. = FALSE)
+    invisible(dir)
+}
+
 #' Append a run entry.
 #'
 #' @param data_origins the run's distinct non-null `data_origin` values, in
@@ -458,10 +505,7 @@
                               data_origins = character(),
                               index = NULL) {
     kind <- match.arg(kind, .MZSTACK_KINDS)
-    if (run_id %in% vapply(m$runs, function(r) as.character(r$run_id),
-                           character(1)))
-        stop("A run with id '", run_id, "' is already in this dataset.",
-             call. = FALSE)
+    .manifest_check_run_id(m, run_id)
     signal <- list(layout = layout, profile = profile, centroid = centroid)
     if (length(partitioning))
         signal$partitioning <- as.character(partitioning)

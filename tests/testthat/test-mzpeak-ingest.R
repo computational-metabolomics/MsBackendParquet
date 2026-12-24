@@ -320,3 +320,176 @@ test_that("adding archives extends an existing dataset", {
     expect_error(createMzPeakDataset(a, path = ds, verbose = FALSE),
                  "already exists")
 })
+
+test_that("a refused append leaves the committed run alone (D-076, D-069)", {
+    root <- tempfile()
+    dir.create(root)
+    d <- .two_run_dataset(root)
+    idx <- list.files(file.path(d$ds, "index"), recursive = TRUE,
+                      full.names = TRUE)
+    before <- tools::md5sum(idx)
+    manifest <- readLines(file.path(d$ds, "mzStack.json"))
+
+    ## A second archive that publishes the run id QC01 again.
+    dup <- file.path(root, "again")
+    .make_mzpeak_archive(dup, n = 6L, run_id = "QC01", mz_offset = 500)
+    expect_error(addMzPeakArchives(d$ds, dup, verbose = FALSE),
+                 "already in this dataset")
+    expect_error(addMzPeakArchives(d$ds, dup, link = "copy",
+                                   verbose = FALSE),
+                 "already in this dataset")
+
+    ## Nothing was written: not the index, not the manifest, not a copy.
+    expect_identical(tools::md5sum(idx), before)
+    expect_identical(list.files(file.path(d$ds, "index"), recursive = TRUE,
+                                full.names = TRUE), idx)
+    expect_identical(readLines(file.path(d$ds, "mzStack.json")), manifest)
+    expect_false(dir.exists(file.path(d$ds, "runs")))
+
+    .invalidate_dataset_cache(d$ds)
+    be <- backendInitialize(MsBackendParquet(), path = d$ds)
+    expect_identical(length(be), 10L)
+    sd <- spectraData(be, c("rtime", "spectrum_id_"))
+    expect_equal(sd$rtime, c(1:6, 1:4))
+    expect_identical(as.integer(sd$spectrum_id_), 1:10)
+})
+
+## Zip `files`, named relative to `dir`, into `zipfile`.
+.zip_in <- function(dir, zipfile, files) {
+    owd <- setwd(dir)
+    on.exit(setwd(owd))
+    utils::zip(zipfile, files, flags = "-rq")
+}
+
+test_that("a ZIP whose run id is taken is refused before unpacking (D-076)", {
+    skip_if(!nzchar(Sys.which("zip")), "no zip program")
+    root <- tempfile()
+    dir.create(root)
+    d <- .two_run_dataset(root)
+    idx <- list.files(file.path(d$ds, "index", "spectra"), recursive = TRUE,
+                      full.names = TRUE)
+    before <- tools::md5sum(idx)
+
+    ## Wrapped in a top-level directory, and stored at the root.
+    zips <- file.path(root, c("wrapped.mzpeak", "flat.mzpeak"))
+    .zip_in(root, zips[1L], "QC01")
+    .zip_in(d$a, zips[2L], list.files(d$a))
+    for (z in zips)
+        expect_error(addMzPeakArchives(d$ds, z, verbose = FALSE),
+                     "already in this dataset")
+
+    expect_identical(tools::md5sum(idx), before)
+    expect_false(dir.exists(file.path(d$ds, "runs")))
+
+    ## An untaken ZIP still unpacks and ingests, keeping the run id.
+    .make_mzpeak_archive(file.path(root, "QC03"), n = 2L, run_id = "QC03")
+    z3 <- file.path(root, "QC03.mzpeak")
+    .zip_in(root, z3, "QC03")
+    addMzPeakArchives(d$ds, z3, verbose = FALSE)
+    r <- .manifest_runs(.manifest_read(d$ds))
+    expect_identical(r$run_id, c("QC01", "QC02", "QC03"))
+    expect_identical(tools::md5sum(idx), before)
+})
+
+test_that("a case variant of a taken run id is refused (D-076, D-069)", {
+    root <- tempfile()
+    dir.create(root)
+    d <- .two_run_dataset(root)
+    idx <- list.files(file.path(d$ds, "index"), recursive = TRUE,
+                      full.names = TRUE)
+    before <- tools::md5sum(idx)
+
+    ## `run_id=qc01` is the directory `run_id=QC01` on macOS and Windows.
+    low <- file.path(root, "low")
+    .make_mzpeak_archive(low, n = 6L, run_id = "qc01", mz_offset = 500)
+    expect_error(addMzPeakArchives(d$ds, low, verbose = FALSE),
+                 "already in this dataset as 'QC01'")
+    if (nzchar(Sys.which("zip"))) {
+        z <- file.path(root, "low.mzpeak")
+        .zip_in(low, z, list.files(low))
+        expect_error(addMzPeakArchives(d$ds, z, verbose = FALSE),
+                     "already in this dataset as 'QC01'")
+    }
+
+    expect_identical(tools::md5sum(idx), before)
+    expect_identical(list.files(file.path(d$ds, "index"), recursive = TRUE,
+                                full.names = TRUE), idx)
+    expect_false(dir.exists(file.path(d$ds, "runs")))
+    .invalidate_dataset_cache(d$ds)
+    be <- backendInitialize(MsBackendParquet(), path = d$ds)
+    expect_identical(length(be), 10L)
+    sd <- spectraData(be, c("rtime", "dataOrigin"))
+    expect_equal(sd$rtime, c(1:6, 1:4))
+    expect_false(anyNA(sd$dataOrigin))
+})
+
+test_that("archives sharing a basename never touch a committed run (D-069)", {
+    skip_if(!nzchar(Sys.which("zip")), "no zip program")
+    root <- tempfile()
+    dir.create(root)
+    d <- .two_run_dataset(root)
+
+    ## Two ZIPs named X.mzpeak, publishing different run ids.
+    src <- file.path(root, c("one", "two"))
+    .make_mzpeak_archive(file.path(src[1L], "X"), n = 2L, run_id = "QC03",
+                         mz_offset = 20000)
+    .make_mzpeak_archive(file.path(src[2L], "X"), n = 2L, run_id = "QC04",
+                         mz_offset = 30000)
+    zips <- file.path(src, "X.mzpeak")
+    for (i in 1:2)
+        .zip_in(file.path(src[i], "X"), zips[i],
+                list.files(file.path(src[i], "X")))
+    addMzPeakArchives(d$ds, zips[1L], verbose = FALSE)
+    qc03 <- list.files(file.path(d$ds, "runs", "run_id=QC03"),
+                       full.names = TRUE)
+    before <- tools::md5sum(qc03)
+    addMzPeakArchives(d$ds, zips[2L], verbose = FALSE)
+    expect_identical(tools::md5sum(qc03), before)
+    expect_setequal(list.files(file.path(d$ds, "runs")),
+                    c("run_id=QC03", "run_id=QC04"))
+
+    ## The same with copies of two directories named X.
+    addMzPeakArchives(d$ds, file.path(src[1L], "X"), link = "copy",
+                      verbose = FALSE) |>
+        expect_error("already in this dataset")
+    .make_mzpeak_archive(file.path(root, "three", "X"), n = 2L,
+                         run_id = "QC05", mz_offset = 40000)
+    addMzPeakArchives(d$ds, file.path(root, "three", "X"), link = "copy",
+                      verbose = FALSE)
+    expect_identical(tools::md5sum(qc03), before)
+
+    .invalidate_dataset_cache(d$ds)
+    be <- backendInitialize(MsBackendParquet(), path = d$ds)
+    expect_identical(length(be), 16L)
+    first <- vapply(peaksData(be)[c(11L, 13L, 15L)],
+                    function(m) m[1L, "mz"], numeric(1))
+    expect_equal(first, c(20000, 30000, 40000) + 100 + 1)
+})
+
+test_that("ZIP members are located one way for the check and the unpack (D-076)", {
+    loc <- .mzpeak_zip_locate(c("./mzpeak_index.json", "./a.parquet"))
+    expect_identical(loc, list(member = "./mzpeak_index.json", root = ""))
+    loc <- .mzpeak_zip_locate(c("QC01/", "./QC01/mzpeak_index.json"))
+    expect_identical(loc, list(member = "./QC01/mzpeak_index.json",
+                               root = "QC01"))
+    expect_null(.mzpeak_zip_locate(c("a/mzpeak_index.json",
+                                     "b/mzpeak_index.json")))
+    expect_null(.mzpeak_zip_locate("a/b/mzpeak_index.json"))
+
+    ## Without a run id, a wrapped ZIP's run is named for its directory both
+    ## when the id is checked and when the run is recorded.
+    skip_if(!nzchar(Sys.which("zip")), "no zip program")
+    root <- tempfile()
+    dir.create(root)
+    d <- .two_run_dataset(root)
+    .make_mzpeak_archive(file.path(root, "QC07"), n = 2L, run_id = NA)
+    z <- file.path(root, "other.mzpeak")
+    .zip_in(root, z, "QC07")
+    addMzPeakArchives(d$ds, z, verbose = FALSE)
+    expect_identical(.manifest_runs(.manifest_read(d$ds))$run_id,
+                     c("QC01", "QC02", "QC07"))
+    expect_true(.mzpeak_is_archive(
+        file.path(d$ds, "runs", "run_id=QC07", "QC07")))
+    expect_error(addMzPeakArchives(d$ds, z, verbose = FALSE),
+                 "already in this dataset")
+})

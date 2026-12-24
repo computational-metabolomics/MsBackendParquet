@@ -22,14 +22,15 @@ addMzPeakArchives(
 \arguments{
 \item{archives}{\code{character} with paths to mzPeak archives. Each may be an
 unpacked directory or a \code{.mzpeak} ZIP file. ZIPs are unpacked into
-\verb{<path>/runs}.}
+\verb{<path>/runs/run_id=<id>}. A run id already in the dataset, compared
+case-insensitively, is refused before anything is written.}
 
 \item{path}{\code{character(1)} with the dataset directory. For
 \code{createMzPeakDataset()} it must not already hold a dataset.}
 
 \item{link}{\code{character(1)}; \code{"reference"} (the default) records where each
-archive is and leaves it there, \code{"copy"} copies it under \verb{<path>/runs}
-so the dataset is self-contained.}
+archive is and leaves it there, \code{"copy"} copies it to
+\verb{<path>/runs/run_id=<id>} so the dataset is self-contained.}
 
 \item{verbose}{\code{logical(1)} whether to report progress.}
 }
