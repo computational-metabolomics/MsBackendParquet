@@ -234,21 +234,41 @@
                             verbose = TRUE) {
     archive <- normalizePath(archive, mustWork = TRUE)
 
+    # [D-076] Resolve the run id and refuse a taken one before anything is
+    # unpacked, copied or indexed, so a refused append leaves every
+    # committed file as it was [D-069]. A ZIP's id comes from its index
+    # alone; the fallback name is the one `.mzpeak_unpack()` would give.
+    if (dir.exists(archive)) {
+        pre <- list(index = .mzpeak_read_index(archive))
+        named <- archive
+    } else {
+        pre <- .mzpeak_zip_index(archive)
+        named <- if (nzchar(pre$root)) pre$root else basename(archive)
+    }
+    run_id <- .resolve_run_id(pre, named)
+    .manifest_check_run_id(m, run_id)
+
+    # [D-069] Every file the append writes lies under a directory named for
+    # the new run id, which no committed run's files use: its index under
+    # `index/spectra/run_id=<id>/` and an unpacked or copied archive under
+    # `runs/run_id=<id>/`, never under the archive's own basename, which a
+    # committed run may share.
+    dest <- file.path(path, "runs", paste0("run_id=", run_id))
+    if (!dir.exists(archive) || identical(link, "copy"))
+        .manifest_check_unclaimed(m, path, dest)
     if (!dir.exists(archive)) {
-        dest <- file.path(path, "runs", basename(archive))
         if (verbose)
             message("  unpacking '", basename(archive), "' ...")
         archive <- .mzpeak_unpack(archive, dest)
     } else if (identical(link, "copy")) {
-        dest <- file.path(path, "runs", basename(archive))
         dir.create(dest, recursive = TRUE, showWarnings = FALSE)
+        # Anything already there is undeclared, left by a failed append.
         file.copy(list.files(archive, full.names = TRUE), dest,
-                  recursive = TRUE)
+                  recursive = TRUE, overwrite = TRUE)
         archive <- normalizePath(dest)
     }
 
     v <- .mzpeak_validate(archive)
-    run_id <- .resolve_run_id(v, archive)
     uid_base <- .manifest_next_uid_base(m)
     built <- .build_run_index(
         v, run_id, uid_base,
@@ -301,14 +321,15 @@
 #'
 #' @param archives `character` with paths to mzPeak archives. Each may be an
 #'     unpacked directory or a `.mzpeak` ZIP file. ZIPs are unpacked into
-#'     `<path>/runs`.
+#'     `<path>/runs/run_id=<id>`. A run id already in the dataset, compared
+#'     case-insensitively, is refused before anything is written.
 #'
 #' @param path `character(1)` with the dataset directory. For
 #'     `createMzPeakDataset()` it must not already hold a dataset.
 #'
 #' @param link `character(1)`; `"reference"` (the default) records where each
-#'     archive is and leaves it there, `"copy"` copies it under `<path>/runs`
-#'     so the dataset is self-contained.
+#'     archive is and leaves it there, `"copy"` copies it to
+#'     `<path>/runs/run_id=<id>` so the dataset is self-contained.
 #'
 #' @param verbose `logical(1)` whether to report progress.
 #'

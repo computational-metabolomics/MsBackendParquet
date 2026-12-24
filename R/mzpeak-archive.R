@@ -465,6 +465,51 @@
     if (is.null(out)) empty else out
 }
 
+#' Locate the archive inside a `.mzpeak` ZIP from its member names.
+#'
+#' A ZIP may store its members at the root or wrap them in a single top-level
+#' directory; both are accepted, and a leading `./` on member names is
+#' ignored. `.mzpeak_zip_index()` (the run id pre-check, D-076) and
+#' `.mzpeak_unpack()` both locate the archive here, so the run id checked
+#' before ingest writes anything is the one ingest records.
+#'
+#' @param members `character` member names, as `utils::unzip(list = TRUE)`
+#'     lists them.
+#'
+#' @return `list` with `member`, the index's member name as stored, and
+#'     `root`, the archive directory relative to where the ZIP unpacks (`""`
+#'     for the root); `NULL` when there is no single index to find.
+#'
+#' @noRd
+.mzpeak_zip_locate <- function(members) {
+    rel <- sub("^(\\./)+", "", members)
+    hit <- which(rel == .MZPEAK_INDEX_FILE)
+    if (length(hit) != 1L)
+        hit <- which(dirname(rel) != "." & !grepl("/", dirname(rel)) &
+                     basename(rel) == .MZPEAK_INDEX_FILE)
+    if (length(hit) != 1L)
+        return(NULL)
+    root <- dirname(rel[hit])
+    list(member = members[hit], root = if (root == ".") "" else root)
+}
+
+#' The members of a `.mzpeak` ZIP, located with `.mzpeak_zip_locate()`.
+#'
+#' @noRd
+.mzpeak_zip_root <- function(zipfile) {
+    members <- tryCatch(
+        utils::unzip(zipfile, list = TRUE)$Name,
+        error = function(e)
+            mzstackError("archive",
+                         "Could not read '", zipfile, "' as a ZIP: ",
+                         conditionMessage(e)))
+    loc <- .mzpeak_zip_locate(members)
+    if (is.null(loc))
+        mzstackError("archive",
+                     "No ", .MZPEAK_INDEX_FILE, " found in '", zipfile, "'.")
+    loc
+}
+
 #' Unpack a `.mzpeak` ZIP into `dest`, returning the archive directory.
 #'
 #' mzPeak ZIPs store their members uncompressed, so this is a copy rather
@@ -473,18 +518,33 @@
 #'
 #' @noRd
 .mzpeak_unpack <- function(zipfile, dest) {
+    loc <- .mzpeak_zip_root(zipfile)
     if (!dir.exists(dest))
         dir.create(dest, recursive = TRUE)
     utils::unzip(zipfile, exdir = dest)
-    # A ZIP may wrap its members in a single top-level directory, or store
-    # them at the root. Accept both.
-    if (file.exists(.mzpeak_index_path(dest)))
-        return(dest)
-    subs <- list.dirs(dest, recursive = FALSE)
-    hit <- subs[vapply(subs, .mzpeak_is_archive, logical(1))]
-    if (length(hit) == 1L)
-        return(hit)
-    mzstackError("archive",
-                 "No ", .MZPEAK_INDEX_FILE, " found after unpacking '", zipfile,
-                 "'.")
+    dir <- if (nzchar(loc$root)) file.path(dest, loc$root) else dest
+    if (!.mzpeak_is_archive(dir))
+        mzstackError("archive",
+                     "No ", .MZPEAK_INDEX_FILE, " found after unpacking '",
+                     zipfile, "'.")
+    dir
+}
+
+#' Read a `.mzpeak` ZIP's index without unpacking it into the dataset.
+#'
+#' Only `mzpeak_index.json` is extracted, into a temporary directory outside
+#' the dataset, so the run id can be resolved and checked (D-076) before
+#' ingest writes anything under the dataset (D-069).
+#'
+#' @return `list` with `index` (as `.mzpeak_read_index()` returns it) and
+#'     `root`, as `.mzpeak_zip_locate()` returns it.
+#'
+#' @noRd
+.mzpeak_zip_index <- function(zipfile) {
+    loc <- .mzpeak_zip_root(zipfile)
+    tmp <- tempfile("mzpeak-index-")
+    on.exit(unlink(tmp, recursive = TRUE), add = TRUE)
+    utils::unzip(zipfile, files = loc$member, exdir = tmp)
+    dir <- if (nzchar(loc$root)) file.path(tmp, loc$root) else tmp
+    list(index = .mzpeak_read_index(dir), root = loc$root)
 }
