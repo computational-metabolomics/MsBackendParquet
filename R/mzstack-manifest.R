@@ -293,10 +293,19 @@
     tmp <- paste0(fl, ".tmp-", Sys.getpid())
     # `auto_unbox` would write a one-element array as a scalar; `I()` exempts
     # the fields the format defines as arrays.
-    for (i in seq_along(m$runs))
-        if (!is.null(m$runs[[i]]$signal$partitioning))
+    for (i in seq_along(m$runs)) {
+        r <- m$runs[[i]]
+        if (!is.null(r$signal$partitioning))
             m$runs[[i]]$signal$partitioning <-
-                I(as.character(unlist(m$runs[[i]]$signal$partitioning)))
+                I(as.character(unlist(r$signal$partitioning)))
+        # [D-017] `data_origins` and [D-038] `index.row_groups` are arrays.
+        if (!is.null(r$data_origins))
+            m$runs[[i]]$data_origins <-
+                I(as.character(unlist(r$data_origins)))
+        if (!is.null(r$index$row_groups))
+            m$runs[[i]]$index$row_groups <-
+                I(as.integer(unlist(r$index$row_groups)))
+    }
     writeLines(jsonlite::toJSON(.json_exact_doubles(m), auto_unbox = TRUE,
                                 pretty = TRUE, null = "null", na = "null",
                                 json_verbatim = TRUE),
@@ -431,13 +440,23 @@
 
 #' Append a run entry.
 #'
+#' @param data_origins the run's distinct non-null `data_origin` values, in
+#'     order of first appearance (mzStack-1 [D-017]).
+#'
+#' @param index `list(path, row_groups)`: the derived index file holding the
+#'     run's rows, relative to the dataset, and the first and last of its row
+#'     groups holding them, counted from 0 ([D-038]). `NULL` where the run
+#'     has no derived index.
+#'
 #' @noRd
 .manifest_add_run <- function(m, run_id, kind, path, n_spectra, layout,
                               profile = NA_character_,
                               centroid = NA_character_,
                               partitioning = character(),
                               uid_base = .manifest_next_uid_base(m),
-                              source = NA_character_) {
+                              source = NA_character_,
+                              data_origins = character(),
+                              index = NULL) {
     kind <- match.arg(kind, .MZSTACK_KINDS)
     if (run_id %in% vapply(m$runs, function(r) as.character(r$run_id),
                            character(1)))
@@ -448,16 +467,63 @@
         signal$partitioning <- as.character(partitioning)
     if (length(source) && !is.na(source))
         signal$source <- as.character(source)[1L]
-    m$runs[[length(m$runs) + 1L]] <- list(
+    # [D-013] Every field that applies to the run, `data_origins` ([D-017])
+    # and `index` ([D-038]) included.
+    entry <- list(
         run_id = run_id,
         kind = kind,
         path = path,
         n_spectra = as.integer(n_spectra),
         uid_base = as.integer(uid_base),
         ingested_at = as.integer(m$generation),
-        signal = signal,
-        projections = stats::setNames(list(), character()))
+        data_origins = as.character(data_origins))
+    if (!is.null(index))
+        entry$index <- list(path = as.character(index$path)[1L],
+                            row_groups = as.integer(index$row_groups))
+    entry$signal <- signal
+    entry$projections <- stats::setNames(list(), character())
+    m$runs[[length(m$runs) + 1L]] <- entry
     m
+}
+
+#' The distinct non-null `data_origin` values of the spectra in `files`, in
+#' order of first appearance, i.e. of `spectrum_id_` (mzStack-1 [D-017]).
+#'
+#' Read with the options of the dataset view, so a `data_origin` held as a
+#' Hive partition key is found too, and with the value the view presents.
+#'
+#' @noRd
+.parquet_data_origins <- function(files) {
+    if (!length(files))
+        return(character())
+    con <- .duckdb_con()
+    src <- paste0("read_parquet([",
+                  paste(DBI::dbQuoteString(con, files), collapse = ", "),
+                  "], hive_partitioning = TRUE, hive_types_autocast = 0",
+                  ", union_by_name = TRUE)")
+    have <- names(DBI::dbGetQuery(con, paste0("SELECT * FROM ", src,
+                                              " LIMIT 0")))
+    if (!all(c("data_origin", "spectrum_id_") %in% have))
+        return(character())
+    as.character(DBI::dbGetQuery(con, paste0(
+        "SELECT \"data_origin\" FROM ", src,
+        " WHERE \"data_origin\" IS NOT NULL GROUP BY \"data_origin\"",
+        " ORDER BY min(\"spectrum_id_\")"))$data_origin)
+}
+
+#' A run entry's `index` field for a derived index file holding only that
+#' run: the file relative to the dataset and its first and last row group
+#' (mzStack-1 [D-038]). `NULL` for a file without row groups.
+#'
+#' @noRd
+.run_index_entry <- function(path, rel) {
+    con <- .duckdb_con()
+    n <- as.integer(DBI::dbGetQuery(con, paste0(
+        "SELECT num_row_groups FROM parquet_file_metadata(",
+        DBI::dbQuoteString(con, file.path(path, rel)), ")"))$num_row_groups)
+    if (!length(n) || is.na(n) || n < 1L)
+        return(NULL)
+    list(path = rel, row_groups = c(0L, n - 1L))
 }
 
 #' Write the manifest for a dataset converted from raw MS data files.
@@ -479,11 +545,17 @@
         # them on tie-breaking alone.
         if (!length(n) || is.na(n) || !n)
             next
+        # [D-017] data_origins. No `index` ([D-038]): native runs have no
+        # derived index yet.
         m <- .manifest_add_run(
             m, run_id = r$run_id, kind = "native",
             path = .run_rel_dir(r$run_id),
             n_spectra = n, layout = "list", partitioning = partitioning,
-            uid_base = base, source = r$source %||% NA_character_)
+            uid_base = base, source = r$source %||% NA_character_,
+            data_origins = .parquet_data_origins(list.files(
+                r$path %||% .run_dir(path, r$run_id),
+                pattern = "\\.parquet$", recursive = TRUE,
+                full.names = TRUE)))
         base <- base + n
     }
     n_disk <- .dataset_n_spectra(path)
