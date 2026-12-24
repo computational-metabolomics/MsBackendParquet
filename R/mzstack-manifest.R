@@ -493,7 +493,9 @@
 #' @param index `list(path, row_groups)`: the derived index file holding the
 #'     run's rows, relative to the dataset, and the first and last of its row
 #'     groups holding them, counted from 0 ([D-038]). `NULL` where the run
-#'     has no derived index.
+#'     has no derived index. A run of no spectra has no rows in any index
+#'     file, so its `index` is written as JSON null whatever is passed
+#'     ([D-038]).
 #'
 #' @noRd
 .manifest_add_run <- function(m, run_id, kind, path, n_spectra, layout,
@@ -521,7 +523,12 @@
         uid_base = as.integer(uid_base),
         ingested_at = as.integer(m$generation),
         data_origins = as.character(data_origins))
-    if (!is.null(index))
+    # [D-038] A run of no spectra has no rows in any index file: its
+    # `index` is null. `[<-` with list(NULL) keeps the element, which
+    # `toJSON(null = "null")` writes as null.
+    if (identical(as.integer(n_spectra), 0L))
+        entry["index"] <- list(NULL)
+    else if (!is.null(index))
         entry$index <- list(path = as.character(index$path)[1L],
                             row_groups = as.integer(index$row_groups))
     entry$signal <- signal
@@ -569,9 +576,8 @@
 #' group, counted from 0 (mzStack-1 [D-038]).
 #'
 #' The file holds this run alone, so its range is every row group it has. A
-#' file without row groups (a run of no spectra) is recorded as `[0, 0]`,
-#' as mzstack-py records it, so the entry still carries the `index` the
-#' manifest schema requires.
+#' file of no rows means a run of no spectra, which has no rows in any index
+#' file: its `index` is `NULL`, written as null ([D-038]).
 #'
 #' @noRd
 .run_index_entry <- function(path, file) {
@@ -581,13 +587,13 @@
         stop("Index file '", file, "' is not inside the dataset '", path,
              "'.", call. = FALSE)
     con <- .duckdb_con()
-    n <- as.integer(DBI::dbGetQuery(con, paste0(
-        "SELECT num_row_groups FROM parquet_file_metadata(",
-        DBI::dbQuoteString(con, abs), ")"))$num_row_groups)
-    if (!length(n) || is.na(n))
-        n <- 0L
+    meta <- DBI::dbGetQuery(con, paste0(
+        "SELECT num_rows, num_row_groups FROM parquet_file_metadata(",
+        DBI::dbQuoteString(con, abs), ")"))
+    if (!nrow(meta) || is.na(meta$num_rows[1L]) || meta$num_rows[1L] == 0)
+        return(NULL)
     list(path = substring(abs, nchar(root) + 2L),
-         row_groups = c(0L, max(n - 1L, 0L)))
+         row_groups = c(0L, as.integer(meta$num_row_groups[1L]) - 1L))
 }
 
 #' Write the manifest for a dataset converted from raw MS data files.

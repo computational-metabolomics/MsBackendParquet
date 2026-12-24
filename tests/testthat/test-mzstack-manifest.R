@@ -276,20 +276,34 @@ test_that("[D-017] native manifests pass manifest.schema.json but for the index 
     }
 })
 
-test_that("[D-038] a run of no spectra records row groups [0, 0] and validates", {
+test_that("[D-038] a run of no spectra has a null index and validates", {
     root <- tempfile()
     dir.create(root)
     a <- file.path(root, "EMPTY")
+    b <- file.path(root, "QC01")
     .make_mzpeak_archive(a, n = 0L, run_id = "EMPTY")
+    .make_mzpeak_archive(b, n = 3L, run_id = "QC01")
     ds <- file.path(root, "ds")
     createMzPeakDataset(a, path = ds, verbose = FALSE)
-    r <- .raw_runs(ds)[[1L]]
+    addMzPeakArchives(ds, b, verbose = FALSE)
+    runs <- .raw_runs(ds)
+    r <- runs[[1L]]
     expect_identical(r$n_spectra, 0L)
-    expect_identical(r$index$path,
-                     file.path("index", "spectra", "run_id=EMPTY",
-                               "part-0.parquet"))
-    expect_identical(r$index$row_groups, list(0L, 0L))
+    ## Written as null: the field is present, not left out, and names no
+    ## row groups, since the run has no rows in any index file.
+    expect_true("index" %in% names(r))
+    expect_null(r$index)
     expect_identical(r$data_origins, list())
+    expect_identical(runs[[2L]]$index$row_groups, list(0L, 0L))
+    expect_true(grepl('"index": null',
+                      paste(readLines(file.path(ds, "mzStack.json")),
+                            collapse = "\n"), fixed = TRUE))
+    ## A rewrite keeps the null.
+    writeManifest(ds, readManifest(ds))
+    expect_identical(.raw_runs(ds), runs)
+    ## A file of no rows names no row groups.
+    expect_null(.run_index_entry(ds, file.path(
+        ds, "index", "spectra", "run_id=EMPTY", "part-0.parquet")))
     .skip_without_manifest_schema()
     expect_identical(nrow(.manifest_schema_errors(ds)), 0L)
 })

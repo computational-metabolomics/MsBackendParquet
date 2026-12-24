@@ -3,7 +3,8 @@
 - Run entries in `mzStack.json` now carry `data_origins`, the distinct
   `dataOrigin` values of the run in order of first appearance, and runs
   ingested from mzPeak archives carry `index`, the index file and row groups
-  holding their spectra, as mzStack 0.2.0 requires. Manifests of mzPeak
+  holding their spectra, as mzStack 0.2.0 requires. A run of no spectra has
+  no rows in any index file, so its `index` is null. Manifests of mzPeak
   datasets now validate against the specification's `manifest.schema.json`.
   Native runs carry no `index` yet, because native datasets have no derived
   index.
