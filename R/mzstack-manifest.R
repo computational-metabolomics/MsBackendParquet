@@ -491,6 +491,9 @@
 #'
 #' Read with the options of the dataset view, so a `data_origin` held as a
 #' Hive partition key is found too, and with the value the view presents.
+#' Files without a `data_origin` column hold no origins. Files without
+#' `spectrum_id_` are a Format error: the order of first appearance cannot be
+#' established, and an empty list would hide the run's origins.
 #'
 #' @noRd
 .parquet_data_origins <- function(files) {
@@ -503,8 +506,14 @@
                   ", union_by_name = TRUE)")
     have <- names(DBI::dbGetQuery(con, paste0("SELECT * FROM ", src,
                                               " LIMIT 0")))
-    if (!all(c("data_origin", "spectrum_id_") %in% have))
+    if (!"data_origin" %in% have)
         return(character())
+    if (!"spectrum_id_" %in% have)
+        mzstackError("format",
+                     "Spectra files have 'data_origin' but no ",
+                     "'spectrum_id_', so the order of their data origins ",
+                     "cannot be established ([D-017]): ",
+                     paste(files, collapse = ", "))
     as.character(DBI::dbGetQuery(con, paste0(
         "SELECT \"data_origin\" FROM ", src,
         " WHERE \"data_origin\" IS NOT NULL GROUP BY \"data_origin\"",
@@ -512,18 +521,29 @@
 }
 
 #' A run entry's `index` field for a derived index file holding only that
-#' run: the file relative to the dataset and its first and last row group
-#' (mzStack-1 [D-038]). `NULL` for a file without row groups.
+#' run: `file` relative to the dataset at `path`, and its first and last row
+#' group, counted from 0 (mzStack-1 [D-038]).
+#'
+#' The file holds this run alone, so its range is every row group it has. A
+#' file without row groups (a run of no spectra) is recorded as `[0, 0]`,
+#' as mzstack-py records it, so the entry still carries the `index` the
+#' manifest schema requires.
 #'
 #' @noRd
-.run_index_entry <- function(path, rel) {
+.run_index_entry <- function(path, file) {
+    root <- normalizePath(path, winslash = "/", mustWork = TRUE)
+    abs <- normalizePath(file, winslash = "/", mustWork = TRUE)
+    if (!startsWith(abs, paste0(root, "/")))
+        stop("Index file '", file, "' is not inside the dataset '", path,
+             "'.", call. = FALSE)
     con <- .duckdb_con()
     n <- as.integer(DBI::dbGetQuery(con, paste0(
         "SELECT num_row_groups FROM parquet_file_metadata(",
-        DBI::dbQuoteString(con, file.path(path, rel)), ")"))$num_row_groups)
-    if (!length(n) || is.na(n) || n < 1L)
-        return(NULL)
-    list(path = rel, row_groups = c(0L, n - 1L))
+        DBI::dbQuoteString(con, abs), ")"))$num_row_groups)
+    if (!length(n) || is.na(n))
+        n <- 0L
+    list(path = substring(abs, nchar(root) + 2L),
+         row_groups = c(0L, max(n - 1L, 0L)))
 }
 
 #' Write the manifest for a dataset converted from raw MS data files.
@@ -545,8 +565,9 @@
         # them on tie-breaking alone.
         if (!length(n) || is.na(n) || !n)
             next
-        # [D-017] data_origins. No `index` ([D-038]): native runs have no
-        # derived index yet.
+        # [D-017] data_origins. No `index` ([D-038]) yet: native datasets
+        # have no derived index ([D-037]) to name, so their manifests still
+        # fail the schema's `index` requirement until one is built.
         m <- .manifest_add_run(
             m, run_id = r$run_id, kind = "native",
             path = .run_rel_dir(r$run_id),
