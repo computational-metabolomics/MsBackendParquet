@@ -251,13 +251,18 @@
     n <- .build_run_index(
         v, run_id, uid_base,
         file.path(.index_spectra_path(path), paste0("run_id=", run_id)))
+    # [D-038] The run's index file and row groups; [D-017] its data origins.
+    rel <- file.path("index", "spectra", paste0("run_id=", run_id),
+                     "part-0.parquet")
 
     m <- .manifest_add_run(
         m, run_id = run_id, kind = "mzpeak", path = archive,
         n_spectra = n, layout = v$layout,
         profile = if (is.na(v$profile)) NA_character_ else basename(v$profile),
         centroid = if (is.na(v$centroid)) NA_character_
-                   else basename(v$centroid))
+                   else basename(v$centroid),
+        data_origins = .parquet_data_origins(file.path(path, rel)),
+        index = .run_index_entry(path, rel))
     .update_column_map(path, run_id, v)
     if (verbose) {
         message("  ", run_id, ": ", n, " spectra")

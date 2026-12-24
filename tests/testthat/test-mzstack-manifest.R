@@ -161,3 +161,78 @@ test_that("a mixed-kind manifest is rejected rather than guessed at", {
     expect_error(.dataset_kind(ds), "mixes run kinds")
     expect_error(.dataset_kind(ds), class = "mzstack_format")
 })
+
+## [D-013] Each run entry carries every field that applies to it, among them
+## `data_origins` ([D-017]) and `index` ([D-038]); manifest.schema.json makes
+## both required. Arrays stay arrays when they hold one element.
+
+.raw_runs <- function(path)
+    jsonlite::fromJSON(file.path(path, "mzStack.json"),
+                       simplifyVector = FALSE)$runs
+
+test_that("[D-017] native run entries list their data origins in order", {
+    root <- tempfile()
+    dir.create(root)
+    be <- .native_dataset(root)
+    runs <- .raw_runs(.path(be))
+    expect_identical(lapply(runs, `[[`, "data_origins"),
+                     list(list("file-a"), list("file-b")))
+
+    ## A run holding several origins lists each once, in order of first
+    ## appearance, and leaves out a missing one.
+    sd <- S4Vectors::DataFrame(
+        msLevel = rep(1L, 4L), rtime = as.numeric(1:4),
+        dataOrigin = c("b", NA, "a", "b"), run_id = rep("r1", 4L))
+    sd$mz <- IRanges::NumericList(lapply(1:4, function(i) 100 + i),
+                                  compress = FALSE)
+    sd$intensity <- IRanges::NumericList(lapply(1:4, function(i) 10),
+                                         compress = FALSE)
+    path <- file.path(root, "mixed-origins")
+    backendInitialize(MsBackendParquet(), path = path, data = sd)
+    runs <- .raw_runs(path)
+    expect_length(runs, 1L)
+    expect_identical(runs[[1L]]$data_origins, list("b", "a"))
+})
+
+test_that("[D-013] [D-017] [D-038] mzPeak run entries carry index and data_origins", {
+    root <- tempfile()
+    dir.create(root)
+    a <- file.path(root, "QC01")
+    b <- file.path(root, "QC02")
+    .make_mzpeak_archive(a, n = 4L, run_id = "QC01")
+    .make_mzpeak_archive(b, n = 3L, run_id = "QC02")
+    ds <- file.path(root, "ds")
+    createMzPeakDataset(a, path = ds, verbose = FALSE)
+    addMzPeakArchives(ds, b, verbose = FALSE)
+
+    ## The fields manifest.schema.json requires of every run.
+    required <- c("run_id", "kind", "n_spectra", "uid_base", "ingested_at",
+                  "data_origins", "index", "signal")
+    runs <- .raw_runs(ds)
+    expect_length(runs, 2L)
+    for (r in runs) {
+        expect_true(all(required %in% names(r)), info = r$run_id)
+        ## [D-038] The index file holds the run's rows, in the row groups
+        ## named, counted from 0.
+        expect_identical(r$index$path,
+                         file.path("index", "spectra",
+                                   paste0("run_id=", r$run_id),
+                                   "part-0.parquet"))
+        f <- file.path(ds, r$index$path)
+        expect_true(file.exists(f))
+        rdr <- arrow::ParquetFileReader$create(f)
+        expect_identical(r$index$row_groups,
+                         list(0L, as.integer(rdr$num_row_groups) - 1L))
+        expect_identical(as.integer(rdr$num_rows), r$n_spectra)
+        ## [D-017] One archive, one data origin: the value the view presents.
+        expect_length(r$data_origins, 1L)
+    }
+    be <- backendInitialize(MsBackendParquet(), path = ds)
+    expect_identical(unlist(lapply(runs, `[[`, "data_origins")),
+                     unique(dataOrigin(be)))
+
+    ## A rewrite of the manifest keeps both fields and their array shape.
+    writeManifest(ds, readManifest(ds))
+    expect_identical(lapply(.raw_runs(ds), `[`, c("data_origins", "index")),
+                     lapply(runs, `[`, c("data_origins", "index")))
+})
